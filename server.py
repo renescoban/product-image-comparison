@@ -1,110 +1,82 @@
-#!/usr/bin/env python3
 """
-Simple HTTP server with CORS proxy to serve the image comparison tool.
-This allows loading external images that have CORS restrictions.
+Flask-based CORS proxy server for separate deployment.
+This proxies external images to bypass CORS restrictions.
 """
-import http.server
-import socketserver
+from flask import Flask, Response, jsonify
+import requests
 import os
-import webbrowser
-import urllib.request
-import urllib.parse
-from urllib.parse import unquote, urlparse
-import json
+from urllib.parse import urlparse, unquote
 
-PORT = 8000
+app = Flask(__name__)
 
-class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
-    def end_headers(self):
-        # Add CORS headers to allow cross-origin requests
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'X-Requested-With')
-        super().end_headers()
+@app.route('/proxy/<path:url>')
+def cors_proxy(url):
+    """Proxy external images to bypass CORS restrictions"""
+    try:
+        # Decode the URL
+        target_url = unquote(url)
 
-    def do_GET(self):
-        # Handle CORS proxy requests
-        if self.path.startswith('/proxy/'):
-            self.handle_cors_proxy()
-        else:
-            # Serve static files normally
-            super().do_GET()
+        # Validate URL
+        parsed = urlparse(target_url)
+        if not parsed.scheme or not parsed.netloc:
+            return jsonify({"error": "Invalid URL"}), 400
 
-    def handle_cors_proxy(self):
-        """Proxy external images to bypass CORS restrictions"""
-        try:
-            # Extract the target URL from the path
-            target_url = self.path[7:]  # Remove '/proxy/' prefix
-            target_url = urllib.parse.unquote(target_url)
+        # Only allow HTTP/HTTPS URLs
+        if parsed.scheme not in ['http', 'https']:
+            return jsonify({"error": "Only HTTP/HTTPS URLs are allowed"}), 400
 
-            # Validate URL
-            parsed = urlparse(target_url)
-            if not parsed.scheme or not parsed.netloc:
-                self.send_error(400, "Invalid URL")
-                return
+        print(f"🔄 Proxying: {target_url}")
 
-            # Only allow HTTP/HTTPS URLs
-            if parsed.scheme not in ['http', 'https']:
-                self.send_error(400, "Only HTTP/HTTPS URLs are allowed")
-                return
+        # Set up request with user agent to avoid blocking
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+        }
 
-            print(f"🔄 Proxying: {target_url}")
+        # Fetch the image
+        response = requests.get(target_url, headers=headers, timeout=15, stream=True)
 
-            # Set up request with user agent to avoid blocking
-            req = urllib.request.Request(
-                target_url,
-                headers={
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-                }
-            )
+        # Check if request was successful
+        response.raise_for_status()
 
-            # Fetch the image
-            with urllib.request.urlopen(req, timeout=10) as response:
-                content_type = response.headers.get('content-type', 'application/octet-stream')
+        # Create response with proper headers
+        def generate():
+            for chunk in response.iter_content(chunk_size=8192):
+                if chunk:
+                    yield chunk
 
-                # Send response headers
-                self.send_response(200)
-                self.send_header('Content-Type', content_type)
-                self.send_header('Cache-Control', 'public, max-age=3600')  # Cache for 1 hour
-                self.end_headers()
+        return Response(
+            generate(),
+            status=response.status_code,
+            content_type=response.headers.get('content-type', 'application/octet-stream'),
+            headers={
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Methods': 'GET',
+                'Access-Control-Allow-Headers': 'Content-Type',
+                'Cache-Control': 'public, max-age=3600'  # Cache for 1 hour
+            }
+        )
 
-                # Stream the content
-                while True:
-                    data = response.read(8192)
-                    if not data:
-                        break
-                    self.wfile.write(data)
+    except requests.exceptions.RequestException as e:
+        print(f"❌ Proxy error: {e}")
+        return jsonify({"error": f"Failed to fetch image: {str(e)}"}), 500
+    except Exception as e:
+        print(f"❌ Unexpected error: {e}")
+        return jsonify({"error": f"Unexpected error: {str(e)}"}), 500
 
-        except Exception as e:
-            print(f"❌ Proxy error: {e}")
-            self.send_error(500, f"Proxy error: {str(e)}")
+@app.route('/health')
+def health_check():
+    """Health check endpoint"""
+    return jsonify({"status": "healthy", "service": "cors-image-proxy"})
 
-    def log_message(self, format, *args):
-        # Only log errors and proxy requests, not every static file request
-        if "404" in format or "error" in format.lower() or "proxy" in format.lower():
-            super().log_message(format, *args)
+@app.route('/test')
+def test_proxy():
+    """Test endpoint to verify proxy is working"""
+    return jsonify({
+        "message": "CORS Image Proxy is running!",
+        "usage": "/proxy/{image_url}",
+        "example": "/proxy/https://example.com/image.jpg"
+    })
 
-def run_server():
-    """Run the HTTP server"""
-    os.chdir('.')  # Serve from current directory
-
-    with socketserver.TCPServer(("", PORT), CustomHTTPRequestHandler) as httpd:
-        print(f"🚀 Server running at http://localhost:{PORT}")
-        print("📁 Serving files from:", os.getcwd())
-        print("🌐 Open your browser to: http://localhost:8000/index.html")
-        print("❌ Press Ctrl+C to stop the server")
-
-        # Auto-open browser
-        try:
-            webbrowser.open(f"http://localhost:{PORT}/index.html")
-        except:
-            pass  # Ignore if browser can't be opened
-
-        try:
-            httpd.serve_forever()
-        except KeyboardInterrupt:
-            print("\n👋 Server stopped")
-            httpd.shutdown()
-
-if __name__ == "__main__":
-    run_server()
+if __name__ == '__main__':
+    port = int(os.environ.get('PORT', 5000))
+    app.run(host='0.0.0.0', port=port, debug=False)
